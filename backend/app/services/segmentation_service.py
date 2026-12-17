@@ -1,5 +1,5 @@
 import base64
-import threading
+import gc
 from io import BytesIO
 from pathlib import Path
 
@@ -7,9 +7,11 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from app.config import MASK_DIR, SEGFORMER_MODEL_NAME
+from app.config import MASK_DIR
 from app.schemas import ComponentKey, DetectedComponent
 from app.services.estimation_service import refresh_component_areas
+
+MAX_ANALYSIS_DIMENSION = 800
 
 COMPONENT_CONFIG: list[tuple[ComponentKey, str, list[int]]] = [
     ("walls", "Exterior Walls", [59, 139, 214]),           # Blue
@@ -23,67 +25,6 @@ COMPONENT_CONFIG: list[tuple[ComponentKey, str, list[int]]] = [
     ("railings", "Balcony Railings", [244, 63, 94]),      # Rose
     ("gates", "Compound Gates", [20, 184, 166]),          # Teal
 ]
-
-_MODEL_LOCK = threading.Lock()
-_CACHED_PROCESSOR = None
-_CACHED_MODEL = None
-_MODEL_LOAD_FAILED = False
-
-
-def _load_segformer():
-    """Lazy-load SegFormer ADE20K processor and model once per process."""
-    global _CACHED_PROCESSOR, _CACHED_MODEL, _MODEL_LOAD_FAILED
-    if _CACHED_MODEL is not None and _CACHED_PROCESSOR is not None:
-        return _CACHED_PROCESSOR, _CACHED_MODEL
-    if _MODEL_LOAD_FAILED:
-        return None, None
-
-    with _MODEL_LOCK:
-        if _CACHED_MODEL is not None and _CACHED_PROCESSOR is not None:
-            return _CACHED_PROCESSOR, _CACHED_MODEL
-        if _MODEL_LOAD_FAILED:
-            return None, None
-        try:
-            try:
-                from transformers import (
-                    SegformerForSemanticSegmentation,
-                    SegformerImageProcessorPil as ImageProcessorCls,
-                )
-            except ImportError:
-                from transformers import (
-                    SegformerForSemanticSegmentation,
-                    SegformerImageProcessor as ImageProcessorCls,
-                )
-
-            try:
-                processor = ImageProcessorCls.from_pretrained(
-                    SEGFORMER_MODEL_NAME,
-                    local_files_only=True,
-                )
-                model = SegformerForSemanticSegmentation.from_pretrained(
-                    SEGFORMER_MODEL_NAME,
-                    local_files_only=True,
-                )
-            except Exception:
-                processor = ImageProcessorCls.from_pretrained(SEGFORMER_MODEL_NAME)
-                model = SegformerForSemanticSegmentation.from_pretrained(SEGFORMER_MODEL_NAME)
-            model.eval()
-            _CACHED_PROCESSOR = processor
-            _CACHED_MODEL = model
-            return processor, model
-        except Exception:
-            _MODEL_LOAD_FAILED = True
-            return None, None
-
-
-def _find_label_ids(id2label: dict[int, str], keywords: set[str]) -> set[int]:
-    """Match ADE20K class IDs whose normalized label matches any keyword."""
-    matched: set[int] = set()
-    for idx, label in id2label.items():
-        tokens = {part.strip().lower() for part in str(label).replace(",", ";").split(";")}
-        if tokens & keywords:
-            matched.add(int(idx))
-    return matched
 
 
 def _clean_binary_mask(mask: np.ndarray, kernel_size: int = 5, min_area: int = 60) -> np.ndarray:
@@ -383,7 +324,7 @@ def _refine_pillars_balconies_railings_gates(
 
 
 def _fallback_opencv_segmentation(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict[str, set[int]]]:
-    """Deterministic OpenCV fallback if SegFormer weights are unavailable offline."""
+    """Lightweight OpenCV/PIL heuristic segmentation within low-RAM limits."""
     h, w, _ = rgb.shape
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
 
@@ -392,11 +333,16 @@ def _fallback_opencv_segmentation(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarr
     )
     is_green = (hsv[:, :, 0] >= 32) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 45)
     is_ground = np.arange(h)[:, None] > h * 0.88
+    exclusion = is_sky | is_green | is_ground
 
-    building = _keep_primary_building(~(is_sky | is_green | is_ground), is_green | is_sky, h * w)
-    seg_map = np.zeros((h, w), dtype=np.int32)
+    building = _keep_primary_building(~exclusion, exclusion, h * w)
+    seg_map = np.zeros((h, w), dtype=np.uint8)
     seg_map[building] = 1
+    seg_map[exclusion] = 2
     conf_map = np.full((h, w), 0.72, dtype=np.float32)
+
+    del hsv, is_sky, is_green, is_ground, exclusion, building
+
     groups = {
         "building": {1},
         "roof": set(),
@@ -406,56 +352,17 @@ def _fallback_opencv_segmentation(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarr
         "balcony": set(),
         "railing": set(),
         "gate": set(),
-        "exclude": set(),
+        "exclude": {2},
     }
     return seg_map, conf_map, groups
 
 
-def _run_segformer_inference(
+def _run_lightweight_segmentation(
     rgb: np.ndarray,
 ) -> tuple[str, np.ndarray, np.ndarray, dict[str, set[int]]]:
-    """Run SegFormer ADE20K inference or fall back cleanly to OpenCV structural segmentation."""
-    processor, model = _load_segformer()
-    if processor is None or model is None:
-        seg_map, conf_map, groups = _fallback_opencv_segmentation(rgb)
-        return "opencv_structural_cv", seg_map, conf_map, groups
-
-    import torch
-    import torch.nn.functional as F
-
-    pil_img = Image.fromarray(rgb)
-    inputs = processor(images=pil_img, return_tensors="pt")
-    with torch.no_grad():
-        outputs = model(**inputs)
-        logits = outputs.logits
-        upsampled = F.interpolate(
-            logits,
-            size=(rgb.shape[0], rgb.shape[1]),
-            mode="bilinear",
-            align_corners=False,
-        )
-        probs = torch.softmax(upsampled, dim=1)
-        max_probs, pred_ids = probs.max(dim=1)
-
-    seg_map = pred_ids[0].cpu().numpy().astype(np.int32)
-    conf_map = max_probs[0].cpu().numpy().astype(np.float32)
-    id2label = model.config.id2label
-
-    groups = {
-        "building": _find_label_ids(id2label, {"building", "house", "wall", "skyscraper", "tower"}),
-        "roof": _find_label_ids(id2label, {"roof", "awning", "canopy", "ceiling"}),
-        "window": _find_label_ids(id2label, {"windowpane", "window"}),
-        "door": _find_label_ids(id2label, {"door"}),
-        "pillar": _find_label_ids(id2label, {"column", "pillar"}),
-        "balcony": _find_label_ids(id2label, {"balcony", "porch"}),
-        "railing": _find_label_ids(id2label, {"railing", "bannister"}),
-        "gate": _find_label_ids(id2label, {"gate", "fence"}),
-        "exclude": _find_label_ids(
-            id2label,
-            {"sky", "tree", "grass", "plant", "flower", "car", "truck", "road", "sidewalk", "earth", "person"},
-        ),
-    }
-    return "segformer_ade20k_cv", seg_map, conf_map, groups
+    """Run lightweight OpenCV structural segmentation (bypasses heavy PyTorch/SegFormer models)."""
+    seg_map, conf_map, groups = _fallback_opencv_segmentation(rgb)
+    return "opencv_structural_cv", seg_map, conf_map, groups
 
 
 def _save_overlay_image(
@@ -527,12 +434,15 @@ def analyze_house_exterior(
     image_path: Path,
     reference_width_ft: float,
 ) -> dict[str, object]:
-    """Run 10-component architectural segmentation and persist mask artifacts."""
+    """Run lightweight 10-component OpenCV/PIL segmentation within 512MB RAM limits."""
     with Image.open(image_path) as img:
-        rgb = np.array(img.convert("RGB"))
+        rgb_img = img.convert("RGB")
+        if rgb_img.width > MAX_ANALYSIS_DIMENSION or rgb_img.height > MAX_ANALYSIS_DIMENSION:
+            rgb_img.thumbnail((MAX_ANALYSIS_DIMENSION, MAX_ANALYSIS_DIMENSION), Image.Resampling.LANCZOS)
+        rgb = np.array(rgb_img)
 
     height, width, _ = rgb.shape
-    engine_name, seg_map, conf_map, groups = _run_segformer_inference(rgb)
+    engine_name, seg_map, conf_map, groups = _run_lightweight_segmentation(rgb)
 
     exclude_ids = groups.get("exclude", set())
     exclusion_mask = np.isin(seg_map, list(exclude_ids))
@@ -632,6 +542,35 @@ def analyze_house_exterior(
         building_width_px=building_width_px,
         image_width_px=width,
     )
+
+    # Explicitly release large temporary NumPy buffers before returning (512MB RAM cap)
+    del (
+        rgb,
+        seg_map,
+        conf_map,
+        exclusion_mask,
+        building_raw,
+        building_mask,
+        ys,
+        xs,
+        ade_roof,
+        ade_window,
+        ade_door,
+        roof_mask,
+        parapets_mask,
+        windows_mask,
+        grills_mask,
+        doors_mask,
+        occupied,
+        pillars_mask,
+        balconies_mask,
+        railings_mask,
+        gates_mask,
+        non_wall,
+        walls_mask,
+        masks,
+    )
+    gc.collect()
 
     return {
         "segmentation_engine": engine_name,

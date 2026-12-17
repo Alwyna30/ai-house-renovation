@@ -20,15 +20,18 @@ class UploadResponse(BaseModel):
     status: str
 
 
+MAX_UPLOAD_DIMENSION = 800
+
+
 @router.post(
     "/upload",
     response_model=UploadResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def upload_house_image(file: UploadFile = File(...)) -> UploadResponse:
-    """Validate and store an uploaded house exterior photograph."""
+    """Validate, downscale to max 800x800, and store an uploaded house exterior photograph."""
     try:
-        result = await save_uploaded_house_image(file)
+        result = await save_uploaded_house_image(file, max_dimension=MAX_UPLOAD_DIMENSION)
         return UploadResponse(**result)
     finally:
         await file.close()

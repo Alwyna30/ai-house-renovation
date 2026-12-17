@@ -139,6 +139,20 @@ def test_upload_validation(client: TestClient):
     )
     assert oversized.status_code == 413
 
+    # High-res valid image (> 800px) must be downscaled to <= 800x800 on upload
+    large_buf = io.BytesIO()
+    Image.new("RGB", (1600, 1200), (200, 200, 200)).save(large_buf, format="JPEG")
+    scaled_resp = client.post(
+        "/api/v1/upload",
+        files={"file": ("large_house.jpg", large_buf.getvalue(), "image/jpeg")},
+    )
+    assert scaled_resp.status_code == 201
+    scaled = scaled_resp.json()
+    try:
+        assert scaled["dimensions"] == {"width": 800, "height": 600}
+    finally:
+        (UPLOAD_DIR / scaled["filename"]).unlink(missing_ok=True)
+
 
 def test_complex_house_full_workflow_masks_variants_rates_and_pdf(client: TestClient):
     house_bytes = _make_complex_two_story_house_png()
@@ -170,7 +184,7 @@ def test_complex_house_full_workflow_masks_variants_rates_and_pdf(client: TestCl
         analyze_resp = client.post(f"/api/v1/projects/{project_id}/analyze")
         assert analyze_resp.status_code == 200
         analyzed = analyze_resp.json()
-        assert analyzed["segmentation_engine"] == "segformer_ade20k_cv"
+        assert analyzed["segmentation_engine"] == "opencv_structural_cv"
         assert len(analyzed["detected_components"]) == 10
         assert (MASK_DIR / Path(analyzed["segmentation_overlay_url"]).name).is_file()
 
